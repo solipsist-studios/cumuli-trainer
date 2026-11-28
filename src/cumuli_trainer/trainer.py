@@ -254,7 +254,7 @@ class Trainer:
         it always renders through the per-view path.
         Returns (rgb, alpha, info, the first view's sliced Gaussians)."""
         vm, ks = self.data.viewmats[batch.index], self.data.Ks[batch.index]
-        w, h = self.data.width, self.data.height
+        w, h = (batch.width, batch.height) if batch.width else (self.data.width, self.data.height)
         views = batch.views if batch.views is not None else [int(i) for i in batch.index.tolist()]
         rolling = [self.data.rolling[i] for i in views]
         if self.learning_offsets(step):
@@ -364,7 +364,7 @@ class Trainer:
                 means, quats, scales, opac = sliced[key]
                 best = torch.maximum(best, view_contribution(
                     means, quats, scales, opac, self.data.viewmats[i:i + 1],
-                    self.data.Ks[i:i + 1], self.data.width, self.data.height))
+                    self.data.Ks[i:i + 1], cam.width, cam.height))
         return best
 
     def save_ply(self, step: int) -> str:

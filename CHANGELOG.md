@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+
+- Training cameras may have different image sizes: images are stored per size and each step's cameras share one.
+
 ## 0.2.0
 
 Requires cumuli-core 0.2.0.
