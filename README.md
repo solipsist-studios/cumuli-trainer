@@ -17,7 +17,7 @@ replacing either:
 
 ```bash
 pip install --no-deps "cumuli-core @ git+https://github.com/solipsist-studios/cumuli-core.git@v0.2.0"
-pip install --no-deps "cumuli-trainer @ git+https://github.com/solipsist-studios/cumuli-trainer.git@v0.2.0"
+pip install --no-deps "cumuli-trainer @ git+https://github.com/solipsist-studios/cumuli-trainer.git@v0.2.1"
 pip install numpy scipy pyyaml tqdm pillow torchmetrics lpips
 ```
 
