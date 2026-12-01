@@ -8,6 +8,12 @@ transfer. Cameras of a synced rig share timestamps: each step takes one
 instant and ``cameras_per_step`` cameras from it, so the Gaussians are sliced
 once and rasterised into all of those cameras in one call.
 
+Cameras may have different image sizes. One rasterisation has one size, so the
+images are stored per size and every batch is drawn from cameras of one size.
+A batch that has fewer cameras than the others only because its size has too
+few of them has its colour weights scaled by its share, so each of its views
+pulls as hard as a view in a full batch.
+
 The sampler walks epochs. In each epoch every instant's cameras are shuffled
 and chunked into batches of ``cameras_per_step``, and the batches of all
 instants are shuffled together, so every training view is used once per
@@ -99,6 +105,8 @@ class Batch:
     crop_size: Tuple[int, int]  # (h, w) shared by every view
     crop_origins: List[Tuple[int, int]]  # per view (y0, x0)
     weights: Optional[torch.Tensor] = None  # [C] loss_weight per view, None when all are 1
+    width: Optional[int] = None  # of every view in the batch
+    height: Optional[int] = None
     times: List[float] = None  # per view, seconds: when that camera took its picture
     views: List[int] = None  # per view, the camera index on the host (same as index)
 
@@ -114,18 +122,18 @@ class TrainData:
         self.device = device
         self.cameras_per_step = int(cameras_per_step)
         self.rng = random.Random(seed)
-        sizes = {(c.width, c.height) for c in cams}
-        if len(sizes) != 1:
-            raise ValueError(f"training cameras have several image sizes {sorted(sizes)}; "
-                             "time-batched rendering needs one size")
-        self.width, self.height = sizes.pop()
+        self.sizes = [(int(c.width), int(c.height)) for c in cams]
+        counts = {size: self.sizes.count(size) for size in sorted(set(self.sizes))}
+        self.mixed = len(counts) > 1
+        # one size for all, or None: ask the batch or the camera
+        self.width, self.height = (None, None) if self.mixed else self.sizes[0]
         if not all(hasattr(c, "loss_weight") for c in cams):
             # An older cumuli-core drops the field at load time, which would
             # train every view at full weight with no sign anything was ignored.
             raise RuntimeError("the installed cumuli-core has no Camera.loss_weight; "
                                "install cumuli-core 0.2.0 or newer")
         n = len(cams)
-        nbytes = n * self.width * self.height * 4
+        nbytes = sum(w * h * 4 for w, h in self.sizes)
         where = data_device
         if where == "auto":
             where = "cpu"
@@ -140,20 +148,27 @@ class TrainData:
                         f"{n} training views need {nbytes / 2**30:.1f} GiB of images and neither the GPU nor the "
                         f"{avail / 2**30:.1f} GiB of free RAM can hold them safely; use fewer cameras or frames, "
                         "or a smaller image size")
-        log(f"Loading Training Cameras: {n} views at {self.width}x{self.height}, "
-            f"{nbytes / 2**30:.2f} GiB as uint8 on {where}")
-        store = torch.empty((n, self.height, self.width, 4), dtype=torch.uint8,
-                            device=device if where == "cuda" else "cpu",
-                            pin_memory=(where == "cpu" and device.type == "cuda"))
+        shape = ", ".join(f"{c} views at {w}x{h}"
+                          for (w, h), c in counts.items())
+        log(f"Loading Training Cameras: {shape}, {nbytes / 2**30:.2f} GiB as uint8 on {where}")
+        stores = {(w, h): torch.empty((c, h, w, 4), dtype=torch.uint8,
+                                      device=device if where == "cuda" else "cpu",
+                                      pin_memory=(where == "cpu" and device.type == "cuda"))
+                  for (w, h), c in counts.items()}
         self.boxes = np.zeros((n, 4), dtype=np.int64)
+        self.slot: List[int] = []  # a view's row in its size's store
+        filled = {size: 0 for size in counts}
         for i, cam in enumerate(cams):
             img = _load_uint8(dataset, cam)
-            if img.shape[:2] != (self.height, self.width):
+            w, h = size = self.sizes[i]
+            if img.shape[:2] != (h, w):
                 raise ValueError(f"{cam.image_path}: image is {img.shape[1]}x{img.shape[0]}, "
-                                 f"transforms say {self.width}x{self.height}")
+                                 f"transforms say {w}x{h}")
             self.boxes[i] = foreground_box(img[..., 3] > 0, crop_margin)
-            store[i].copy_(torch.from_numpy(img))
-        self.images = store
+            stores[size][filled[size]].copy_(torch.from_numpy(img))
+            self.slot.append(filled[size])
+            filled[size] += 1
+        self.images = stores
         self.on_device = where == "cuda"
         self.viewmats, self.Ks = core_render.camera_tensors(cams, device)
         weights = np.array([c.loss_weight for c in cams], dtype=np.float32)
@@ -177,65 +192,81 @@ class TrainData:
             self.groups.append([index[id(c)] for c in members])
         self._epoch: list = []
         self._pos = 0
-        area = ((self.boxes[:, 1] - self.boxes[:, 0]) * (self.boxes[:, 3] - self.boxes[:, 2])).mean()
-        log(f"foreground boxes cover {100 * area / (self.width * self.height):.1f}% of a frame on average")
+        area = ((self.boxes[:, 1] - self.boxes[:, 0]) * (self.boxes[:, 3] - self.boxes[:, 2])
+                / np.array([w * h for w, h in self.sizes])).mean()
+        log(f"foreground boxes cover {100 * area:.1f}% of a frame on average")
 
     def _crop(self, members: List[int]):
         b = self.boxes[members]
-        hc = int(min(self.height, -(-int((b[:, 1] - b[:, 0]).max()) // 16) * 16))
-        wc = int(min(self.width, -(-int((b[:, 3] - b[:, 2]).max()) // 16) * 16))
+        width, height = self.sizes[members[0]]
+        hc = int(min(height, -(-int((b[:, 1] - b[:, 0]).max()) // 16) * 16))
+        wc = int(min(width, -(-int((b[:, 3] - b[:, 2]).max()) // 16) * 16))
         origins = []
         for y0, y1, x0, x1 in b:
             cy, cx = (y0 + y1) // 2, (x0 + x1) // 2
-            oy = int(min(max(cy - hc // 2, 0), self.height - hc))
-            ox = int(min(max(cx - wc // 2, 0), self.width - wc))
+            oy = int(min(max(cy - hc // 2, 0), height - hc))
+            ox = int(min(max(cx - wc // 2, 0), width - wc))
             origins.append((oy, ox))
         return (hc, wc), origins
+
+    def _by_size(self, members: List[int]) -> List[List[int]]:
+        """``members`` split into groups of one image size each, in order."""
+        groups: dict = {}
+        for i in members:
+            groups.setdefault(self.sizes[i], []).append(i)
+        return list(groups.values())
 
     def _new_epoch(self) -> None:
         cps = self.cameras_per_step
         batches = []
-        for t, members in zip(self.times, self.groups):
-            # An instant with visit_weight w is dealt w times per epoch (the fraction by chance), so fast frames
-            # (frame_motion.py) get more of the training. Weight 1 draws nothing extra: unweighted runs are unchanged.
-            w = max(float(getattr(self.cams[i], "visit_weight", 1.0)) for i in members)
-            repeats = int(w)
-            if w - repeats > 0 and self.rng.random() < w - repeats:
-                repeats += 1
-            for _ in range(max(repeats, 1)):
-                m = list(members)
-                self.rng.shuffle(m)
-                for k in range(0, len(m), cps):
-                    chunk = m[k:k + cps]
-                    if len(chunk) < cps and len(m) >= cps:
-                        # top up a short tail from the same instant so every
-                        # batch has the same camera count (same cost per step)
-                        pool = [x for x in m if x not in chunk]
-                        chunk = chunk + self.rng.sample(pool, cps - len(chunk))
-                    batches.append((t, chunk))
+        for t, instant in zip(self.times, self.groups):
+            for members in self._by_size(instant):
+                # An instant with visit_weight w is dealt w times per epoch (the fraction by chance), so fast frames
+                # (frame_motion.py) get more of the training. Weight 1 draws nothing extra: unweighted runs are unchanged.
+                w = max(float(getattr(self.cams[i], "visit_weight", 1.0)) for i in members)
+                repeats = int(w)
+                if w - repeats > 0 and self.rng.random() < w - repeats:
+                    repeats += 1
+                for _ in range(max(repeats, 1)):
+                    m = list(members)
+                    self.rng.shuffle(m)
+                    for k in range(0, len(m), cps):
+                        chunk = m[k:k + cps]
+                        if len(chunk) < cps and len(m) >= cps:
+                            # top up a short tail from the same instant so every
+                            # batch has the same camera count (same cost per step)
+                            pool = [x for x in m if x not in chunk]
+                            chunk = chunk + self.rng.sample(pool, cps - len(chunk))
+                        batches.append((t, chunk))
         self.rng.shuffle(batches)
         width = max(len(c) for _, c in batches)
         idx = torch.tensor([c + [c[-1]] * (width - len(c)) for _, c in batches], dtype=torch.long)
         idx_dev = idx.to(self.device, non_blocking=True)
-        idx_img = idx_dev if self.on_device else idx
+        slots = torch.tensor([[self.slot[i] for i in c] + [self.slot[c[-1]]] * (width - len(c)) for _, c in batches],
+                             dtype=torch.long)
+        idx_img = slots.to(self.device, non_blocking=True) if self.on_device else slots
         self._epoch = []
         for b, (t, chunk) in enumerate(batches):
             size, origins = self._crop(chunk)
             times = [capture_time(self.cams[i]) for i in chunk]
             self._epoch.append((t, idx_dev[b, :len(chunk)], idx_img[b, :len(chunk)], size, origins, times,
-                                list(chunk)))
+                                list(chunk), self.sizes[chunk[0]],
+                                len(chunk) / cps if self.mixed and len(chunk) < cps else 1.0))
         self._pos = 0
 
     def next(self) -> Batch:
         if self._pos >= len(self._epoch):
             self._new_epoch()
-        t, idx, idx_img, size, origins, times, views = self._epoch[self._pos]
+        t, idx, idx_img, size, origins, times, views, size_wh, share = self._epoch[self._pos]
         self._pos += 1
-        imgs = self.images[idx_img]
+        imgs = self.images[size_wh][idx_img]
         if not self.on_device:
             imgs = imgs.to(self.device, non_blocking=True)
         weights = self.view_weights[idx] if self.weighted else None
-        return Batch(time=t, index=idx, images=imgs, crop_size=size, crop_origins=origins,
+        if share != 1.0:
+            weights = self.view_weights[idx] * share
+        return Batch(width=size_wh[0], height=size_wh[1], time=t, index=idx, images=imgs, crop_size=size,
+                     crop_origins=origins,
                      weights=weights, times=times, views=views)
 
     def state_dict(self) -> dict:
